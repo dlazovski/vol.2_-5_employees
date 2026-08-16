@@ -1,0 +1,1370 @@
+{
+  "name": "CompanyWall.mk scraper (ScrapingBee -> Google Sheets)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -620,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8000-000000000002",
+              "name": "city_name",
+              "value": "Штип",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000003",
+              "name": "base_search_url",
+              "value": "https://www.companywall.com.mk/prebaruvanje?cr=MKD&n=&mv=&r=2&c=1517&cp=&at=&area=&subarea=&sbjact=t&blckd=&dbf=&dbt=&type=&bly=2025&dsm[0].Code=201&dsm[0].From=0&dsm[0].To=0&dsm[1].Code=48&dsm[1].From=1&dsm[1].To=5&dsm[-1].Code=0&dsm[-1].From=0&dsm[-1].To=0&distinctcodes=&xpnd=true",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000004",
+              "name": "start_page",
+              "value": 1,
+              "type": "number"
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000005",
+              "name": "max_pages",
+              "value": 200,
+              "type": "number"
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000006",
+              "name": "append_page_param_on_page_one",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000007",
+              "name": "delay_seconds",
+              "value": 1.5,
+              "type": "number"
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000008",
+              "name": "spreadsheet_id",
+              "value": "REPLACE_WITH_SPREADSHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8000-000000000009",
+              "name": "sheet_tab",
+              "value": "Companies",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8000-00000000000a",
+              "name": "errors_tab",
+              "value": "Errors",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": false,
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-00000000000b",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $json.spreadsheet_id }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "={{ $json.sheet_tab }}",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-00000000000c",
+      "name": "Read Existing Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -220,
+        300
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Init Run\"  (Run Once for All Items)\n * Input : rows already present in the Google Sheet (from \"Read Existing Rows\")\n * Output: one item that seeds the pagination loop\n * Also  : resets the run-scoped state held in workflow static data\n */\n\n\nconst cfg = $('Config').first().json;\n\nconst city = String(cfg.city_name || '').trim();\nconst baseUrl = String(cfg.base_search_url || '').trim();\n\nif (!city) throw new Error('Config: \"city_name\" is empty.');\nif (!/^https?:\\/\\//i.test(baseUrl)) {\n  throw new Error('Config: \"base_search_url\" must be a full https:// search URL without the &p= parameter.');\n}\nif (/[?&]p=/.test(baseUrl)) {\n  throw new Error('Config: \"base_search_url\" still contains a &p= page parameter - remove it, the workflow adds it per page.');\n}\n\n/* EMBS values already in the sheet -> deduplication set. */\nconst existing = {};\nlet existingRows = 0;\nfor (const item of $input.all()) {\n  const row = item.json || {};\n  for (const key of Object.keys(row)) {\n    if (String(key).trim().toUpperCase() !== 'EMBS') continue;\n    const v = String(row[key] === null || row[key] === undefined ? '' : row[key]).replace(/\\D+/g, '');\n    if (v) { existing[v] = true; existingRows++; }\n  }\n}\n\nconst state = {\n  runId: String($execution.id),\n  city: city,\n  baseUrl: baseUrl,\n  page: Math.max(1, parseInt(cfg.start_page, 10) || 1),\n  maxPages: Math.max(1, parseInt(cfg.max_pages, 10) || 200),\n  appendPageParamOnPageOne: cfg.append_page_param_on_page_one !== false,\n  retriedJs: false,\n  prevKey: '',\n  iterations: 0,\n  links: [],\n  pages: [],\n  existing: existing,\n  seen: {},\n  stats: {\n    searchPagesFetched: 0,\n    searchJsRetries: 0,\n    profilesFound: 0,\n    profilesParsed: 0,\n    profileJsRetries: 0,\n    appended: 0,\n    skippedDuplicate: 0,\n    errors: 0,\n    missingByField: {}\n  }\n};\n\nconst sd = $getWorkflowStaticData('global');\nsd.cw = state;\n\nreturn [{\n  json: {\n    city: city,\n    base_search_url: baseUrl,\n    start_page: state.page,\n    max_pages: state.maxPages,\n    existing_embs_in_sheet: Object.keys(existing).length,\n    existing_rows_scanned: existingRows,\n    run_id: state.runId\n  }\n}];\n"
+      },
+      "id": "00000000-0000-4000-8000-00000000000d",
+      "name": "Init Run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -20,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Build Search Request\"  (Run Once for All Items)\n * Entry point of the pagination loop. Reached from \"Init Run\" on the first\n * iteration and from \"Wait Between Pages\" on every following iteration.\n */\n\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\n\nif (!st) throw new Error('Pagination state missing - run the workflow from the Manual Trigger so \"Init Run\" executes first.');\n\nlet url = st.baseUrl;\nif (st.page > 1 || st.appendPageParamOnPageOne) {\n  url += (url.indexOf('?') === -1 ? '?' : '&') + 'p=' + st.page;\n}\n\nreturn [{\n  json: {\n    target_url: url,\n    render_js: st.retriedJs ? 'true' : 'false',\n    page: st.page,\n    attempt: st.retriedJs ? 'render_js' : 'plain',\n    city: st.city\n  }\n}];\n"
+      },
+      "id": "00000000-0000-4000-8000-00000000000e",
+      "name": "Build Search Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        180,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://app.scrapingbee.com/api/v1/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "url",
+              "value": "={{ $json.target_url }}"
+            },
+            {
+              "name": "render_js",
+              "value": "={{ $json.render_js }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 180000,
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "id": "00000000-0000-4000-8000-00000000000f",
+      "name": "Fetch Search Page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        380,
+        300
+      ],
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "REPLACE_WITH_SCRAPINGBEE_CREDENTIAL_ID",
+          "name": "ScrapingBee api_key (HTTP Query Auth)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Parse Search Page\"  (Run Once for All Items)\n * Input : raw HTML of one search-results page (ScrapingBee response, text)\n * Output: one item describing what to do next -> action = next_page | retry_js | done\n */\n\n/* ---- inlined from src/lib/parsers.js by scripts/build-workflow.js ---- */\n/*\n * Shared HTML parsing helpers for the CompanyWall.com.mk scraper.\n *\n * IMPORTANT: this file is inlined verbatim into every n8n Code node by\n * scripts/build-workflow.js. It must therefore be:\n *   - dependency free (no require(), no cheerio, no Node-only globals),\n *   - safe to evaluate inside n8n's Code node sandbox.\n *\n * Parsing strategy: the exact CSS structure of companywall.com.mk could not be\n * verified from the build environment, so nothing here depends on a single\n * class name. Every field is resolved through a tier list (DOM attribute hints\n * -> label/value text pairs -> whole-page regex), and each field reports which\n * tier produced it so parse drift is visible in the QC output.\n */\n\nvar SITE_ORIGIN = 'https://www.companywall.com.mk';\n\n/* Cyrillic-aware \"word boundary\": the char after a label must not be a letter/digit. */\nvar LABEL_BOUNDARY = '(?![A-Za-z0-9\\\\u0400-\\\\u04FF])';\n\nvar NAMED_ENTITIES = {\n  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\",\n  laquo: '«', raquo: '»', hellip: '…',\n  ndash: '–', mdash: '—', shy: '', middot: '·', bull: '•'\n};\n\nfunction escapeRe(s) {\n  return String(s).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n}\n\nfunction fromCode(n) {\n  try {\n    if (!isFinite(n) || n < 0 || n > 0x10ffff) return '';\n    return String.fromCodePoint(n);\n  } catch (e) {\n    return '';\n  }\n}\n\nfunction decodeEntities(input) {\n  return String(input == null ? '' : input)\n    .replace(/&([a-z]+);/gi, function (m, name) {\n      var v = NAMED_ENTITIES[String(name).toLowerCase()];\n      return v === undefined ? m : v;\n    })\n    .replace(/&#x([0-9a-f]+);/gi, function (m, hex) { return fromCode(parseInt(hex, 16)); })\n    .replace(/&#(\\d+);/g, function (m, dec) { return fromCode(parseInt(dec, 10)); });\n}\n\nfunction cleanWhitespace(s) {\n  return String(s == null ? '' : s)\n    .replace(/[ ​‎‏﻿]/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\n/*\n * Convert HTML into an array of visible text lines.\n * Block level tags and <br> become line breaks; inline tags (a/span/b/strong)\n * do NOT, so \"label + value\" pairs that live in sibling spans stay on one line.\n * Both layouts are handled downstream (same-line and next-line label matching).\n */\nfunction htmlToLines(html) {\n  if (!html) return [];\n  var s = String(html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|noscript|svg|iframe|template)\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<(script|style|noscript|svg|iframe|template)\\b[^>]*\\/?>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<\\/(p|div|section|article|header|footer|nav|main|aside|tr|td|th|li|ul|ol|dl|dt|dd|h[1-6]|table|tbody|thead|tfoot|form|label|figcaption|address|blockquote|option|span)\\s*>/gi, '\\n');\n  s = s.replace(/<(hr|tr|td|th|li|dt|dd|p|div|h[1-6]|address|label|option|section)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<[^>]*>/g, ' ');\n  s = decodeEntities(s);\n  return s.split('\\n')\n    .map(cleanWhitespace)\n    .filter(function (l) { return l.length > 0; });\n}\n\nfunction htmlToText(html) {\n  return htmlToLines(html).join('\\n');\n}\n\n/* Normalised form used when comparing a line against a label. */\nfunction normLabel(s) {\n  return cleanWhitespace(s)\n    .toUpperCase()\n    .replace(/^[•·*\\-–—\\s]+/, '')\n    .replace(/[\\s:：.–—\\-]+$/, '');\n}\n\n/* Labels that must never be consumed as a *value* for another label. */\nvar KNOWN_LABELS = [\n  'ЕМБС', 'ЕДБ', 'НКЗ', 'НКД',\n  'ТЕЛ', 'ТЕЛЕФОН', 'ФАКС',\n  'Е-ПОШТА', 'Е ПОШТА', 'ЕПОШТА',\n  'E-MAIL', 'EMAIL', 'АДРЕСА', 'ГРАД',\n  'ОПШТИНА', 'ДЕЈНОСТ',\n  'ВЕБ', 'ВЕБ СТРАНА', 'WEB',\n  'ОСНОВНИ ИНФОРМАЦИИ',\n  'КОНТАКТ', 'ПРАВНА ФОРМА',\n  'ГОДИНА НА ОСНОВАЊЕ',\n  'СТАТУС', 'ВРАБОТЕНИ',\n  'ПРИХОД', 'СОПСТВЕНИЦИ',\n  'МЕНАЏМЕНТ'\n];\n\nfunction looksLikeLabel(line) {\n  var n = normLabel(line);\n  if (!n) return true;\n  if (/[:：]\\s*$/.test(cleanWhitespace(line))) return true;\n  for (var i = 0; i < KNOWN_LABELS.length; i++) {\n    if (n === normLabel(KNOWN_LABELS[i])) return true;\n  }\n  return false;\n}\n\n/*\n * Match `label` at the start of `raw`.\n * Returns null when the line does not start with the label, otherwise the\n * remainder of the line ('' when the line is the bare label).\n */\nfunction labelRest(raw, label) {\n  var re = new RegExp(\n    '^\\\\s*(?:[•·*\\\\-]\\\\s*)?' + escapeRe(label) + LABEL_BOUNDARY + '\\\\s*[:：\\\\-–—]?\\\\s*(.*)$',\n    'i'\n  );\n  var m = re.exec(cleanWhitespace(raw));\n  return m ? cleanWhitespace(m[1]) : null;\n}\n\n/*\n * Find every value associated with any of `labels`.\n * Tier A: \"LABEL: value\" on one line.\n * Tier B: a bare \"LABEL\" line, value on one of the following lines.\n */\nfunction findAllLabelValues(lines, labels, opts) {\n  opts = opts || {};\n  var lookahead = opts.lookahead === undefined ? 2 : opts.lookahead;\n  var validate = opts.validate || function () { return true; };\n  var out = [];\n  for (var i = 0; i < lines.length; i++) {\n    for (var j = 0; j < labels.length; j++) {\n      var rest = labelRest(lines[i], labels[j]);\n      if (rest === null) continue;\n      if (rest) {\n        if (validate(rest)) out.push({ value: rest, strategy: 'label-same-line:' + labels[j], line: i });\n        break;\n      }\n      for (var k = 1; k <= lookahead && i + k < lines.length; k++) {\n        var cand = lines[i + k];\n        if (looksLikeLabel(cand)) break;\n        if (validate(cand)) {\n          out.push({ value: cand, strategy: 'label-next-line:' + labels[j], line: i + k });\n          break;\n        }\n      }\n      break;\n    }\n  }\n  return out;\n}\n\nfunction findLabelValue(lines, labels, opts) {\n  var all = findAllLabelValues(lines, labels, opts);\n  return all.length ? all[0] : null;\n}\n\n/* ------------------------------------------------------------------ */\n/* Field extractors                                                     */\n/* ------------------------------------------------------------------ */\n\nfunction attrValue(html, attrRe) {\n  var m = attrRe.exec(String(html || ''));\n  return m ? cleanWhitespace(decodeEntities(m[1])) : '';\n}\n\nfunction extractCompanyName(html, lines) {\n  var h = String(html || '');\n\n  var h1 = /<h1\\b[^>]*>([\\s\\S]*?)<\\/h1>/i.exec(h);\n  if (h1) {\n    var v = cleanWhitespace(decodeEntities(h1[1].replace(/<[^>]*>/g, ' ')));\n    if (v) return { value: v, strategy: 'h1' };\n  }\n\n  var og = attrValue(h, /<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']*)[\"']/i) ||\n           attrValue(h, /<meta[^>]+content=[\"']([^\"']*)[\"'][^>]+property=[\"']og:title[\"']/i);\n  if (og) return { value: stripSiteSuffix(og), strategy: 'og:title' };\n\n  var title = /<title\\b[^>]*>([\\s\\S]*?)<\\/title>/i.exec(h);\n  if (title) {\n    var t = stripSiteSuffix(cleanWhitespace(decodeEntities(title[1])));\n    if (t) return { value: t, strategy: 'title' };\n  }\n\n  var itemprop = attrValue(h, /<[^>]+itemprop=[\"']name[\"'][^>]*>([^<]{2,200})</i);\n  if (itemprop) return { value: itemprop, strategy: 'itemprop=name' };\n\n  if (lines && lines.length) {\n    for (var i = 0; i < Math.min(lines.length, 40); i++) {\n      if (/(ДООЕЛ|ДОО|АД|ТП|ЈТД|ДООЕЛ)\\b/i.test(lines[i]) && lines[i].length > 5) {\n        return { value: lines[i], strategy: 'legal-form-line' };\n      }\n    }\n  }\n  return { value: '', strategy: 'none' };\n}\n\nfunction stripSiteSuffix(s) {\n  return cleanWhitespace(\n    String(s || '').replace(/\\s*[|–—\\-]\\s*CompanyWall.*$/i, '')\n      .replace(/\\s*[|–—\\-]\\s*companywall\\.com\\.mk.*$/i, '')\n  );\n}\n\nfunction digitsOnly(s) { return String(s || '').replace(/\\D+/g, ''); }\n\nfunction extractEmbs(html, lines) {\n  var byLabel = findLabelValue(lines, ['ЕМБС', 'МБС', 'Матичен број', 'Единствен матичен број'], {\n    validate: function (v) { var d = digitsOnly(v); return d.length >= 6 && d.length <= 9 && d === cleanWhitespace(v).replace(/[\\s\\-]/g, ''); }\n  });\n  if (byLabel) return { value: digitsOnly(byLabel.value), strategy: byLabel.strategy };\n\n  var text = lines.join('\\n');\n  var re = /(?:ЕМБС|Матичен\\s*број)\\s*[:：\\-–]?\\s*([0-9][0-9\\s\\-]{4,12})/i;\n  var m = re.exec(text);\n  if (m) {\n    var d = digitsOnly(m[1]);\n    if (d.length >= 6 && d.length <= 9) return { value: d, strategy: 'regex-text' };\n  }\n  return { value: '', strategy: 'none' };\n}\n\nfunction extractEdb(html, lines) {\n  var validate = function (v) {\n    var s = cleanWhitespace(v).replace(/[\\s\\-]/g, '');\n    return /^(MK)?\\d{12,15}$/i.test(s);\n  };\n  var byLabel = findLabelValue(lines, ['ЕДБ', 'Даночен број', 'Единствен даночен број'], { validate: validate });\n  if (byLabel) return { value: cleanWhitespace(byLabel.value).replace(/[\\s\\-]/g, ''), strategy: byLabel.strategy };\n\n  var text = lines.join('\\n');\n  var m = /(?:ЕДБ|Даночен\\s*број)\\s*[:：\\-–]?\\s*((?:MK)?[0-9][0-9\\s\\-]{10,18})/i.exec(text);\n  if (m) {\n    var v = cleanWhitespace(m[1]).replace(/[\\s\\-]/g, '');\n    if (validate(v)) return { value: v, strategy: 'regex-text' };\n  }\n  return { value: '', strategy: 'none' };\n}\n\nvar EMAIL_RE = /[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}/g;\nvar EMAIL_BLOCKLIST = /(companywall|sentry|example\\.(com|org)|domain\\.com|yourdomain|sentry\\.io|wixpress|googlemail\\.com$)/i;\n\nfunction isUsableEmail(e) {\n  if (!e) return false;\n  if (EMAIL_BLOCKLIST.test(e)) return false;\n  if (/\\.(png|jpg|jpeg|gif|svg|webp|css|js)$/i.test(e)) return false;\n  return /^[^@]+@[^@]+\\.[A-Za-z]{2,}$/.test(e);\n}\n\nfunction extractEmails(html, lines) {\n  var found = [];\n  var strategies = [];\n  var h = String(html || '');\n\n  var re = /href\\s*=\\s*[\"']mailto:([^\"'?]+)/gi;\n  var m;\n  while ((m = re.exec(h)) !== null) {\n    var e = cleanWhitespace(decodeEntities(m[1])).toLowerCase();\n    if (isUsableEmail(e)) { found.push(e); }\n  }\n  if (found.length) strategies.push('mailto');\n\n  if (!found.length) {\n    var labelled = findAllLabelValues(lines, ['Е-ПОШТА', 'Е ПОШТА', 'ЕПОШТА', 'Е-mail', 'E-MAIL', 'EMAIL', 'Мејл', 'Пошта'], {\n      validate: function (v) { return EMAIL_RE.test(v) ? (EMAIL_RE.lastIndex = 0, true) : (EMAIL_RE.lastIndex = 0, false); }\n    });\n    for (var i = 0; i < labelled.length; i++) {\n      var mm = String(labelled[i].value).match(EMAIL_RE) || [];\n      for (var j = 0; j < mm.length; j++) {\n        if (isUsableEmail(mm[j].toLowerCase())) found.push(mm[j].toLowerCase());\n      }\n    }\n    if (found.length) strategies.push('label');\n  }\n\n  if (!found.length) {\n    var all = lines.join('\\n').match(EMAIL_RE) || [];\n    for (var k = 0; k < all.length; k++) {\n      if (isUsableEmail(all[k].toLowerCase())) found.push(all[k].toLowerCase());\n    }\n    if (found.length) strategies.push('text-regex');\n  }\n\n  return { value: uniq(found).join(';'), strategy: strategies.join('+') || 'none' };\n}\n\nfunction phoneDigits(s) { return String(s || '').replace(/[^\\d]/g, ''); }\n\nfunction looksLikePhone(s) {\n  var t = cleanWhitespace(s);\n  if (!t) return false;\n  if (!/^[+(]?[\\d][\\d\\s()\\-.\\/]{5,24}$/.test(t)) return false;\n  var d = phoneDigits(t);\n  return d.length >= 6 && d.length <= 15;\n}\n\nfunction splitPhoneList(v) {\n  return String(v || '')\n    .split(/[;,|]|\\s\\/\\s|и\\s/gi)\n    .map(cleanWhitespace)\n    .filter(function (x) { return x.length > 0; });\n}\n\nfunction extractPhones(html, lines) {\n  var found = [];\n  var strategies = [];\n  var h = String(html || '');\n\n  /* Prefer the anchor's visible text (\"033 123 456\") over the href payload\n   * (\"+38933123456\"), falling back to the href when the text is an icon. */\n  var re = /<a\\b[^>]*href\\s*=\\s*[\"']tel:([^\"']+)[\"'][^>]*>([\\s\\S]{0,160}?)<\\/a>/gi;\n  var m;\n  while ((m = re.exec(h)) !== null) {\n    var label = cleanWhitespace(decodeEntities(m[2].replace(/<[^>]*>/g, ' ')));\n    var href = cleanWhitespace(decodeEntities(m[1]));\n    var chosen = looksLikePhone(label) ? label : href;\n    if (looksLikePhone(chosen)) found.push(chosen);\n  }\n  var bareRe = /href\\s*=\\s*[\"']tel:([^\"']+)[\"']/gi;\n  var m0;\n  while ((m0 = bareRe.exec(h)) !== null) {\n    var t0 = cleanWhitespace(decodeEntities(m0[1]));\n    if (looksLikePhone(t0)) found.push(t0);\n  }\n  if (found.length) strategies.push('tel-href');\n\n  var labels = ['ТЕЛ', 'Телефон', 'Телефони', 'Моб', 'Мобилен', 'Контакт телефон'];\n  var labelled = findAllLabelValues(lines, labels, {\n    lookahead: 3,\n    validate: function (v) { return splitPhoneList(v).some(looksLikePhone); }\n  });\n  for (var i = 0; i < labelled.length; i++) {\n    var parts = splitPhoneList(labelled[i].value);\n    for (var j = 0; j < parts.length; j++) if (looksLikePhone(parts[j])) found.push(parts[j]);\n  }\n  if (labelled.length) strategies.push('label');\n\n  /* A bare \"ТЕЛ\" line followed by several phone lines. */\n  for (var x = 0; x < lines.length; x++) {\n    var isBare = labels.some(function (lb) { return labelRest(lines[x], lb) === ''; });\n    if (!isBare) continue;\n    for (var y = 1; y <= 4 && x + y < lines.length; y++) {\n      if (!looksLikePhone(lines[x + y])) break;\n      found.push(cleanWhitespace(lines[x + y]));\n      if (strategies.indexOf('label-block') === -1) strategies.push('label-block');\n    }\n  }\n\n  var seen = {};\n  var out = [];\n  for (var z = 0; z < found.length; z++) {\n    var key = phoneDigits(found[z]).replace(/^389/, '0');\n    if (!key || seen[key]) continue;\n    seen[key] = true;\n    out.push(cleanWhitespace(found[z]));\n  }\n  return { value: out.join(';'), strategy: strategies.join('+') || 'none' };\n}\n\n/* Longest first so \"Извршен директор\" wins over \"Директор\". */\nvar OWNER_ROLES = [\n  'Сопственици',\n  'Сопственик',\n  'Содружник',\n  'Основач',\n  'Управители',\n  'Управител',\n  'Генерален директор',\n  'Извршен директор',\n  'Директор',\n  'Застапник',\n  'Овластено лице',\n  'Одговорно лице',\n  'Ликвидатор',\n  'Прокурист',\n  'Претседател',\n  'Член на управен одбор',\n  'Управен одбор',\n  'Менаџер'\n].sort(function (a, b) { return b.length - a.length; });\n\nvar PCT_RE = /\\(?\\s*(\\d{1,3}(?:[.,]\\d+)?)\\s*%\\s*\\)?/;\n\n/* \"СОПСТВЕНИЦИ И МЕНАЏМЕНТ\" is a section heading, not \"Сопственици: И МЕНАЏМЕНТ\". */\nvar HEADING_WORDS = 'СОПСТВЕНИЦИ|СОПСТВЕНИК|СОПСТВЕНОСТ|МЕНАЏМЕНТ|УПРАВА|УПРАВИТЕЛИ|УПРАВИТЕЛ|СОДРУЖНИЦИ|ЗАСТАПНИЦИ|ЗАСТАПНИК|ОДГОВОРНИ ЛИЦА|ОВЛАСТЕНИ ЛИЦА|ДИРЕКТОРИ';\nvar HEADING_RE = new RegExp('^(?:' + HEADING_WORDS + ')(?:\\\\s*(?:И|,|\\\\/)\\\\s*(?:' + HEADING_WORDS + '))*$');\n\nfunction isSectionHeading(line) {\n  return HEADING_RE.test(normLabel(line));\n}\n\nfunction isPersonish(s) {\n  var t = cleanWhitespace(s);\n  if (t.length < 3 || t.length > 160) return false;\n  if (/^\\d+$/.test(t)) return false;\n  if (looksLikeLabel(t)) return false;\n  return /[A-Za-zЀ-ӿ]{2,}/.test(t);\n}\n\nfunction extractOwners(lines) {\n  var entries = [];\n  var strategies = [];\n\n  for (var i = 0; i < lines.length; i++) {\n    var line = lines[i];\n\n    /* Tier A: \"Улога: ИМЕ (50.00%)\" on a single line. */\n    var matchedRole = null;\n    var rest = null;\n    for (var r = 0; r < OWNER_ROLES.length; r++) {\n      var candidate = labelRest(line, OWNER_ROLES[r]);\n      if (candidate !== null) { matchedRole = OWNER_ROLES[r]; rest = candidate; break; }\n    }\n\n    /* A section heading opens a block of entries; it is never an entry itself. */\n    if (matchedRole !== null && isSectionHeading(line)) rest = '';\n\n    if (matchedRole !== null && rest) {\n      if (isPersonish(rest)) {\n        entries.push(formatOwner(matchedRole, rest, lines[i + 1]));\n        if (strategies.indexOf('role-same-line') === -1) strategies.push('role-same-line');\n      }\n      continue;\n    }\n\n    /* Tier B: bare \"Улога\" line, names on the following lines. */\n    if (matchedRole !== null && rest === '') {\n      for (var k = 1; k <= 6 && i + k < lines.length; k++) {\n        var nxt = lines[i + k];\n        if (isRoleLine(nxt) || looksLikeLabel(nxt)) break;\n        if (!isPersonish(nxt)) break;\n        entries.push(formatOwner(matchedRole, nxt, lines[i + k + 1]));\n        if (strategies.indexOf('role-block') === -1) strategies.push('role-block');\n      }\n      continue;\n    }\n\n    /* Tier C: \"ИМЕ ПРЕЗИМЕ - Управител\" (reversed order). */\n    var revd = /^(.{3,120}?)\\s*[\\-–—]\\s*(.{3,60})$/.exec(line);\n    if (revd) {\n      var tail = cleanWhitespace(revd[2]);\n      for (var q = 0; q < OWNER_ROLES.length; q++) {\n        if (normLabel(tail) === normLabel(OWNER_ROLES[q]) && isPersonish(revd[1])) {\n          entries.push(formatOwner(OWNER_ROLES[q], revd[1], lines[i + 1]));\n          if (strategies.indexOf('role-reversed') === -1) strategies.push('role-reversed');\n          break;\n        }\n      }\n    }\n  }\n\n  return { value: uniq(entries).join('; '), strategy: strategies.join('+') || 'none', count: uniq(entries).length };\n}\n\nfunction isRoleLine(line) {\n  for (var r = 0; r < OWNER_ROLES.length; r++) {\n    if (labelRest(line, OWNER_ROLES[r]) !== null) return true;\n  }\n  return false;\n}\n\nfunction formatOwner(role, name, nextLine) {\n  var n = cleanWhitespace(name).replace(/[;]+$/, '');\n  var pct = PCT_RE.exec(n);\n  if (!pct && nextLine) {\n    var only = cleanWhitespace(nextLine);\n    if (/^\\(?\\s*\\d{1,3}(?:[.,]\\d+)?\\s*%\\s*\\)?$/.test(only)) {\n      n = n + ' (' + only.replace(/[()]/g, '').trim() + ')';\n    }\n  }\n  return cleanWhitespace(role) + ': ' + n;\n}\n\nfunction extractNkz(lines) {\n  var order = [\n    { labels: ['НКЗ'], tag: 'NKZ' },\n    { labels: ['НКД'], tag: 'NKD' },\n    { labels: ['Шифра на дејност', 'Приоритетна дејност', 'Главна дејност', 'Дејност'], tag: 'DEJNOST' }\n  ];\n  for (var i = 0; i < order.length; i++) {\n    var hit = findLabelValue(lines, order[i].labels, { lookahead: 2, validate: function (v) { return cleanWhitespace(v).length > 0; } });\n    if (!hit) continue;\n    var value = cleanWhitespace(hit.value);\n    /* A bare code such as \"47.73\" usually has its description on the next line. */\n    if (/^\\d{2}([.,]\\d{1,3})?$/.test(value)) {\n      var next = lines[hit.line + 1];\n      if (next && !looksLikeLabel(next) && /[A-Za-zЀ-ӿ]{3,}/.test(next)) {\n        value = value + ' ' + cleanWhitespace(next);\n      }\n    }\n    return { value: value, strategy: order[i].tag + '/' + hit.strategy };\n  }\n  return { value: '', strategy: 'none' };\n}\n\nvar STREET_RE = /(^|[\\s,(])(ул\\.|улица|бул\\.|булевар|нас\\.|населба|бб|плоштад)/i;\n\nfunction extractAddress(html, lines, city, companyName) {\n  var h = String(html || '');\n\n  var byLabel = findLabelValue(lines, ['Адреса', 'Адреса на седиште', 'Седиште'], {\n    lookahead: 2,\n    validate: function (v) { return cleanWhitespace(v).length > 4 && !looksLikeLabel(v); }\n  });\n  if (byLabel) return { value: byLabel.value, strategy: byLabel.strategy };\n\n  var attrRe = /<[^>]*(?:itemprop=[\"'](?:address|streetAddress)[\"']|class=[\"'][^\"']*\\baddress\\b[^\"']*[\"'])[^>]*>([\\s\\S]{0,400}?)<\\/(?:div|span|p|address|td|li)>/i;\n  var mm = attrRe.exec(h);\n  if (mm) {\n    var v = cleanWhitespace(decodeEntities(mm[1].replace(/<[^>]*>/g, ' ')));\n    if (v.length > 4) return { value: v, strategy: 'attr-address' };\n  }\n\n  var limit = Math.min(lines.length, 80);\n  for (var i = 0; i < limit; i++) {\n    var line = lines[i];\n    if (looksLikeLabel(line) || line.length < 6 || line.length > 200) continue;\n    if (companyName && normLabel(line) === normLabel(companyName)) continue;\n    if (STREET_RE.test(line) && (!city || line.toLowerCase().indexOf(String(city).toLowerCase()) !== -1 || /\\d/.test(line))) {\n      return { value: line, strategy: 'street-marker-line' };\n    }\n  }\n\n  if (city) {\n    for (var j = 0; j < limit; j++) {\n      var l2 = lines[j];\n      if (looksLikeLabel(l2) || l2.length < 6 || l2.length > 200) continue;\n      if (l2.toLowerCase().indexOf(String(city).toLowerCase()) !== -1 && /\\d/.test(l2)) {\n        return { value: l2, strategy: 'city-line' };\n      }\n    }\n  }\n\n  return { value: '', strategy: 'none' };\n}\n\nfunction uniq(arr) {\n  var seen = {};\n  var out = [];\n  for (var i = 0; i < arr.length; i++) {\n    var v = cleanWhitespace(arr[i]);\n    if (!v) continue;\n    var k = v.toLowerCase();\n    if (seen[k]) continue;\n    seen[k] = true;\n    out.push(v);\n  }\n  return out;\n}\n\n/* ------------------------------------------------------------------ */\n/* Search results page                                                  */\n/* ------------------------------------------------------------------ */\n\nvar PROFILE_PATH_RE = /\\/kompanija\\//i;\n\nfunction absolutise(href, origin) {\n  var u = cleanWhitespace(decodeEntities(String(href || '').replace(/\\\\\\//g, '/')));\n  if (!u) return '';\n  if (/^https?:\\/\\//i.test(u)) return u;\n  if (u.indexOf('//') === 0) return 'https:' + u;\n  if (u.charAt(0) !== '/') u = '/' + u;\n  return (origin || SITE_ORIGIN) + u;\n}\n\nfunction normaliseProfileUrl(u) {\n  var s = String(u || '').split('#')[0].split('?')[0];\n  return s.replace(/\\/+$/, '');\n}\n\nfunction extractProfileLinks(html, origin) {\n  var h = String(html || '');\n  var raw = [];\n\n  var hrefRe = /href\\s*=\\s*[\"']([^\"']+)[\"']/gi;\n  var m;\n  while ((m = hrefRe.exec(h)) !== null) {\n    if (PROFILE_PATH_RE.test(m[1])) raw.push(m[1]);\n  }\n\n  /* JSON/JS payloads escape the slashes: \"\\/kompanija\\/slug\\/ID\" */\n  var jsonRe = /\\\\?\\/kompanija\\\\?\\/[^\"'\\\\\\s<>]+(?:\\\\?\\/[^\"'\\\\\\s<>]+)?/gi;\n  var m2;\n  while ((m2 = jsonRe.exec(h)) !== null) raw.push(m2[0]);\n\n  var abs = raw.map(function (x) { return normaliseProfileUrl(absolutise(x, origin)); })\n    .filter(function (x) { return x && PROFILE_PATH_RE.test(x); })\n    .filter(function (x) { return !/\\/kompanija\\/?$/i.test(x); });\n\n  var strict = abs.filter(function (x) { return /\\/kompanija\\/[^\\/]+\\/[^\\/]+$/i.test(x); });\n  var chosen = strict.length ? strict : abs;\n\n  return { links: uniq(chosen), strict: strict.length > 0 };\n}\n\nvar NO_RESULT_MARKERS = [\n  'нема резултат',\n  'не се пронајдени',\n  'нема пронајдени',\n  'нема податоци',\n  '0 резултат',\n  'no results',\n  'not found'\n];\n\nfunction hasNoResultsMarker(text) {\n  var t = String(text || '').toLowerCase();\n  for (var i = 0; i < NO_RESULT_MARKERS.length; i++) {\n    if (t.indexOf(NO_RESULT_MARKERS[i]) !== -1) return NO_RESULT_MARKERS[i];\n  }\n  return '';\n}\n\n/* Best-effort \"showing X of Y\" style number, logged for QC only. */\nfunction extractTotalCount(lines) {\n  var text = lines.join('\\n');\n  var patterns = [\n    /(?:пронајдени|вкупно|резултати)\\s*[:\\-]?\\s*([\\d.,\\s]{1,12})/i,\n    /([\\d.,\\s]{1,12})\\s*(?:резултати|компании|друштва)/i,\n    /од\\s+([\\d.,\\s]{1,12})/i\n  ];\n  for (var i = 0; i < patterns.length; i++) {\n    var m = patterns[i].exec(text);\n    if (m) {\n      var n = digitsOnly(m[1]);\n      if (n) return { raw: cleanWhitespace(m[0]), number: parseInt(n, 10) };\n    }\n  }\n  return { raw: '', number: null };\n}\n\n/* ------------------------------------------------------------------ */\n/* Whole-page parsers                                                   */\n/* ------------------------------------------------------------------ */\n\nfunction isScrapingBeeError(body) {\n  var s = cleanWhitespace(body).slice(0, 400);\n  if (!s) return 'empty response body';\n  if (s.charAt(0) === '{' && /\"(message|error|errors)\"\\s*:/i.test(s)) return s.slice(0, 300);\n  return '';\n}\n\nfunction parseProfile(html, ctx) {\n  ctx = ctx || {};\n  var lines = htmlToLines(html);\n  var name = extractCompanyName(html, lines);\n  var embs = extractEmbs(html, lines);\n  var edb = extractEdb(html, lines);\n  var email = extractEmails(html, lines);\n  var phone = extractPhones(html, lines);\n  var owners = extractOwners(lines);\n  var nkz = extractNkz(lines);\n  var address = extractAddress(html, lines, ctx.city, name.value);\n\n  var fields = {\n    company_name: name.value,\n    embs: embs.value,\n    tax_number: edb.value,\n    email: email.value,\n    phone: phone.value,\n    owners: owners.value,\n    nkz: nkz.value,\n    address: address.value\n  };\n\n  var strategies = {\n    company_name: name.strategy,\n    embs: embs.strategy,\n    tax_number: edb.strategy,\n    email: email.strategy,\n    phone: phone.strategy,\n    owners: owners.strategy,\n    nkz: nkz.strategy,\n    address: address.strategy\n  };\n\n  var missing = Object.keys(fields).filter(function (k) { return !fields[k]; });\n\n  /* EMBS is the field every downstream step depends on. If the plain HTML did\n   * not yield one, the page is worth one paid render_js retry. */\n  var needsJs = !fields.embs;\n\n  return {\n    fields: fields,\n    strategies: strategies,\n    missing: missing,\n    needsJs: needsJs,\n    lineCount: lines.length,\n    htmlLength: String(html || '').length\n  };\n}\n/* ---- end of inlined parser library ---- */\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\n\n/* What \"Build Search Request\" just asked for. Read from run state rather than\n * $('Build Search Request') so the loop does not depend on n8n's item pairing. */\nconst requestedPage = st.page;\nconst usedJs = st.retriedJs === true;\n\nconst raw = $input.first().json || {};\nconst html = typeof raw.data === 'string' ? raw.data\n  : (typeof raw.body === 'string' ? raw.body : (typeof raw === 'string' ? raw : ''));\n\nconst beeError = isScrapingBeeError(html);\nif (beeError) {\n  throw new Error('ScrapingBee returned an error for search page ' + requestedPage + ': ' + beeError);\n}\n\nst.iterations = (st.iterations || 0) + 1;\nst.stats.searchPagesFetched++;\nif (usedJs) st.stats.searchJsRetries++;\n\nconst found = extractProfileLinks(html, SITE_ORIGIN);\nconst lines = htmlToLines(html);\nconst total = extractTotalCount(lines);\nconst noResultsMarker = hasNoResultsMarker(lines.join('\\n'));\n\n/* Which of this page's links have not been collected on an earlier page. */\nconst known = {};\nfor (const u of st.links) known[u] = true;\nconst newLinks = found.links.filter((u) => !known[u]);\nfor (const u of newLinks) st.links.push(u);\n\nconst pageKey = found.links.slice().sort().join('|').slice(0, 4000);\n\nlet action = 'next_page';\nlet stopReason = '';\n\nif (st.iterations > st.maxPages * 2 + 5) {\n  action = 'done';\n  stopReason = 'iteration guard tripped (' + st.iterations + ' iterations)';\n} else if (found.links.length === 0) {\n  if (!usedJs && !noResultsMarker) {\n    /* Nothing found and no explicit \"no results\" text: could be a JS-rendered list. */\n    action = 'retry_js';\n    stopReason = 'zero links without render_js - retrying with render_js=true';\n  } else {\n    action = 'done';\n    stopReason = noResultsMarker\n      ? 'no-results marker on page (' + noResultsMarker + ')'\n      : 'zero company links returned';\n  }\n} else if (newLinks.length === 0) {\n  action = 'done';\n  stopReason = 'page returned only links already collected (pagination exhausted or clamped)';\n} else if (pageKey && pageKey === st.prevKey) {\n  action = 'done';\n  stopReason = 'page content identical to previous page';\n} else if (st.page >= st.maxPages) {\n  action = 'done';\n  stopReason = 'max_pages limit reached (' + st.maxPages + ')';\n}\n\nst.pages.push({\n  page: requestedPage,\n  render_js: usedJs ? 'true' : 'false',\n  links_on_page: found.links.length,\n  new_links: newLinks.length,\n  strict_pattern: found.strict,\n  total_count_text: total.raw,\n  total_count: total.number,\n  action: action,\n  stop_reason: stopReason\n});\n\nif (action === 'retry_js') {\n  st.retriedJs = true;\n} else if (action === 'next_page') {\n  st.prevKey = pageKey;\n  st.retriedJs = false;\n  st.page = st.page + 1;\n}\n\n/* Page 1 with nothing at all, even after render_js, means the selectors or the\n * search URL are wrong rather than the city being empty - flag it loudly. */\nconst suspect = action === 'done' && st.links.length === 0;\n\nreturn [{\n  json: {\n    action: action,\n    stop_reason: stopReason,\n    suspect_no_results: suspect,\n    page: requestedPage,\n    render_js: usedJs ? 'true' : 'false',\n    links_on_page: found.links.length,\n    new_links: newLinks.length,\n    collected_total: st.links.length,\n    strict_link_pattern: found.strict,\n    reported_total_count: total.number,\n    reported_total_text: total.raw,\n    html_length: String(html || '').length,\n    city: st.city\n  }\n}];\n"
+      },
+      "id": "00000000-0000-4000-8000-000000000010",
+      "name": "Parse Search Page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000011",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "done",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-000000000012",
+      "name": "Pagination Done?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        780,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $('Config').first().json.delay_seconds }}",
+        "unit": "seconds"
+      },
+      "id": "00000000-0000-4000-8000-000000000013",
+      "name": "Wait Between Pages",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        580,
+        500
+      ],
+      "webhookId": "00000000-0000-4000-8000-000000000014"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Emit Profile URLs\"  (Run Once for All Items)\n * Turns the collected profile URLs into one item each, ready for the profile loop.\n */\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\nconst links = Array.from(new Set((st.links || []).map((u) => String(u).trim()).filter(Boolean)));\n\nst.stats.profilesFound = links.length;\n\nif (links.length === 0) {\n  return [{\n    json: {\n      _status: 'no_profiles',\n      city: st.city,\n      base_search_url: st.baseUrl,\n      pages_log: st.pages,\n      message: 'No company profile links were collected for this city. '\n        + 'Check base_search_url, and verify that profile links still match \"/kompanija/<slug>/<id>\".'\n    }\n  }];\n}\n\nreturn links.map((url, i) => ({\n  json: {\n    _status: 'ok',\n    profile_url: url,\n    city: st.city,\n    index: i + 1,\n    of: links.length\n  }\n}));\n"
+      },
+      "id": "00000000-0000-4000-8000-000000000015",
+      "name": "Emit Profile URLs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000016",
+              "leftValue": "={{ $json._status }}",
+              "rightValue": "ok",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-000000000017",
+      "name": "Any Profiles Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Build Search Error Row\"  (Run Once for All Items)\n * Only runs when the whole city produced zero profile URLs, which almost always\n * means a wrong search URL or changed markup rather than an empty city.\n */\n\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\nconst j = $input.first().json || {};\n\nconst pages = (st && st.pages ? st.pages : []).map((p) =>\n  'p' + p.page + '(js=' + p.render_js + ',links=' + p.links_on_page + ',stop=' + (p.stop_reason || '-') + ')'\n).join(' ');\n\nreturn [{\n  json: {\n    city: j.city || (st ? st.city : ''),\n    profile_url: (st ? st.baseUrl : ''),\n    error_message: 'NO PROFILES COLLECTED. ' + (j.message || '') + ' Pages: ' + (pages || 'none'),\n    timestamp: new Date().toISOString()\n  }\n}];\n"
+      },
+      "id": "00000000-0000-4000-8000-000000000018",
+      "name": "Build Search Error Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1180,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.spreadsheet_id }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.errors_tab }}",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "City": "={{ $json.city }}",
+            "Profile URL": "={{ $json.profile_url }}",
+            "Error Message": "={{ $json.error_message }}",
+            "Timestamp": "={{ $json.timestamp }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Profile URL",
+              "displayName": "Profile URL",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Error Message",
+              "displayName": "Error Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-000000000019",
+      "name": "Append Search Error",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1380,
+        500
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {
+          "reset": false
+        }
+      },
+      "id": "00000000-0000-4000-8000-00000000001a",
+      "name": "Loop Over Profiles",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        1380,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Run Summary\"  (Run Once for All Items)\n * Runs once, after the profile loop finishes. Produces a QC line that is written\n * to the Errors tab so every run leaves an auditable trace of what happened and\n * which fields came back blank most often (the early warning for selector drift).\n */\n\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw || { stats: {}, pages: [], city: '' };\nconst s = st.stats || {};\n\nconst missing = Object.keys(s.missingByField || {})\n  .sort((a, b) => s.missingByField[b] - s.missingByField[a])\n  .map((k) => k + '=' + s.missingByField[k])\n  .join(' ');\n\nconst parsed = s.profilesParsed || 0;\nconst warnings = [];\nfor (const key of Object.keys(s.missingByField || {})) {\n  const share = parsed ? s.missingByField[key] / parsed : 0;\n  /* Email and phone are legitimately absent on many companies; the rest are not. */\n  const tolerated = key === 'email' || key === 'phone';\n  if (!tolerated && share > 0.5) {\n    warnings.push('VERIFY SELECTOR: \"' + key + '\" blank on ' + Math.round(share * 100) + '% of pages');\n  }\n}\n\nconst message = 'QC SUMMARY | search pages=' + (s.searchPagesFetched || 0)\n  + ' (js retries=' + (s.searchJsRetries || 0) + ')'\n  + ' | profiles found=' + (s.profilesFound || 0)\n  + ' parsed=' + parsed\n  + ' (js retries=' + (s.profileJsRetries || 0) + ')'\n  + ' | appended=' + (s.appended || 0)\n  + ' duplicates skipped=' + (s.skippedDuplicate || 0)\n  + ' errors=' + (s.errors || 0)\n  + ' | blank fields: ' + (missing || 'none')\n  + (warnings.length ? ' | ' + warnings.join(' ; ') : '');\n\nreturn [{\n  json: {\n    city: st.city,\n    profile_url: '-',\n    error_message: message,\n    timestamp: new Date().toISOString(),\n    stats: s,\n    pages: st.pages,\n    warnings: warnings\n  }\n}];\n"
+      },
+      "id": "00000000-0000-4000-8000-00000000001b",
+      "name": "Run Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.spreadsheet_id }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.errors_tab }}",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "City": "={{ $json.city }}",
+            "Profile URL": "={{ $json.profile_url }}",
+            "Error Message": "={{ $json.error_message }}",
+            "Timestamp": "={{ $json.timestamp }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Profile URL",
+              "displayName": "Profile URL",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Error Message",
+              "displayName": "Error Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-00000000001c",
+      "name": "Append Run Summary",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1800,
+        40
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "amount": "={{ $('Config').first().json.delay_seconds }}",
+        "unit": "seconds"
+      },
+      "id": "00000000-0000-4000-8000-00000000001d",
+      "name": "Wait Between Profiles",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1600,
+        240
+      ],
+      "webhookId": "00000000-0000-4000-8000-00000000001e"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Build Profile Request\"  (Run Once for All Items)\n * Two possible inputs:\n *   1. an item from \"Loop Over Profiles\"  -> first attempt, render_js=false\n *   2. an item from \"Needs JS Retry?\"     -> second attempt, render_js=true\n */\n\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\n\nreturn $input.all().map((item) => {\n  const j = item.json || {};\n  const retry = j._retry_js === true;\n  if (retry) st.stats.profileJsRetries++;\n\n  const request = {\n    target_url: j.profile_url,\n    render_js: retry ? 'true' : 'false',\n    attempt: retry ? 'render_js' : 'plain',\n    profile_url: j.profile_url,\n    city: j.city || (st ? st.city : ''),\n    index: j.index || 0,\n    of: j.of || 0\n  };\n\n  /* The loop handles one company at a time, so the downstream nodes can read\n   * the in-flight request from run state instead of relying on item pairing. */\n  st.current = request;\n\n  return { json: request };\n});\n"
+      },
+      "id": "00000000-0000-4000-8000-00000000001f",
+      "name": "Build Profile Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://app.scrapingbee.com/api/v1/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "url",
+              "value": "={{ $json.target_url }}"
+            },
+            {
+              "name": "render_js",
+              "value": "={{ $json.render_js }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 180000,
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "id": "00000000-0000-4000-8000-000000000020",
+      "name": "Fetch Profile Page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2000,
+        240
+      ],
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "REPLACE_WITH_SCRAPINGBEE_CREDENTIAL_ID",
+          "name": "ScrapingBee api_key (HTTP Query Auth)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Parse Profile\"  (Run Once for All Items)\n * Input : raw HTML of one company profile page\n * Output: one item, _status = ok | needs_js | parse_failed\n * Never throws: a bad page becomes an Errors-tab row instead of a failed run.\n */\n\n/* ---- inlined from src/lib/parsers.js by scripts/build-workflow.js ---- */\n/*\n * Shared HTML parsing helpers for the CompanyWall.com.mk scraper.\n *\n * IMPORTANT: this file is inlined verbatim into every n8n Code node by\n * scripts/build-workflow.js. It must therefore be:\n *   - dependency free (no require(), no cheerio, no Node-only globals),\n *   - safe to evaluate inside n8n's Code node sandbox.\n *\n * Parsing strategy: the exact CSS structure of companywall.com.mk could not be\n * verified from the build environment, so nothing here depends on a single\n * class name. Every field is resolved through a tier list (DOM attribute hints\n * -> label/value text pairs -> whole-page regex), and each field reports which\n * tier produced it so parse drift is visible in the QC output.\n */\n\nvar SITE_ORIGIN = 'https://www.companywall.com.mk';\n\n/* Cyrillic-aware \"word boundary\": the char after a label must not be a letter/digit. */\nvar LABEL_BOUNDARY = '(?![A-Za-z0-9\\\\u0400-\\\\u04FF])';\n\nvar NAMED_ENTITIES = {\n  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\",\n  laquo: '«', raquo: '»', hellip: '…',\n  ndash: '–', mdash: '—', shy: '', middot: '·', bull: '•'\n};\n\nfunction escapeRe(s) {\n  return String(s).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n}\n\nfunction fromCode(n) {\n  try {\n    if (!isFinite(n) || n < 0 || n > 0x10ffff) return '';\n    return String.fromCodePoint(n);\n  } catch (e) {\n    return '';\n  }\n}\n\nfunction decodeEntities(input) {\n  return String(input == null ? '' : input)\n    .replace(/&([a-z]+);/gi, function (m, name) {\n      var v = NAMED_ENTITIES[String(name).toLowerCase()];\n      return v === undefined ? m : v;\n    })\n    .replace(/&#x([0-9a-f]+);/gi, function (m, hex) { return fromCode(parseInt(hex, 16)); })\n    .replace(/&#(\\d+);/g, function (m, dec) { return fromCode(parseInt(dec, 10)); });\n}\n\nfunction cleanWhitespace(s) {\n  return String(s == null ? '' : s)\n    .replace(/[ ​‎‏﻿]/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\n/*\n * Convert HTML into an array of visible text lines.\n * Block level tags and <br> become line breaks; inline tags (a/span/b/strong)\n * do NOT, so \"label + value\" pairs that live in sibling spans stay on one line.\n * Both layouts are handled downstream (same-line and next-line label matching).\n */\nfunction htmlToLines(html) {\n  if (!html) return [];\n  var s = String(html);\n  s = s.replace(/<!--[\\s\\S]*?-->/g, ' ');\n  s = s.replace(/<(script|style|noscript|svg|iframe|template)\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>/gi, ' ');\n  s = s.replace(/<(script|style|noscript|svg|iframe|template)\\b[^>]*\\/?>/gi, ' ');\n  s = s.replace(/<br\\s*\\/?>/gi, '\\n');\n  s = s.replace(/<\\/(p|div|section|article|header|footer|nav|main|aside|tr|td|th|li|ul|ol|dl|dt|dd|h[1-6]|table|tbody|thead|tfoot|form|label|figcaption|address|blockquote|option|span)\\s*>/gi, '\\n');\n  s = s.replace(/<(hr|tr|td|th|li|dt|dd|p|div|h[1-6]|address|label|option|section)\\b[^>]*>/gi, '\\n');\n  s = s.replace(/<[^>]*>/g, ' ');\n  s = decodeEntities(s);\n  return s.split('\\n')\n    .map(cleanWhitespace)\n    .filter(function (l) { return l.length > 0; });\n}\n\nfunction htmlToText(html) {\n  return htmlToLines(html).join('\\n');\n}\n\n/* Normalised form used when comparing a line against a label. */\nfunction normLabel(s) {\n  return cleanWhitespace(s)\n    .toUpperCase()\n    .replace(/^[•·*\\-–—\\s]+/, '')\n    .replace(/[\\s:：.–—\\-]+$/, '');\n}\n\n/* Labels that must never be consumed as a *value* for another label. */\nvar KNOWN_LABELS = [\n  'ЕМБС', 'ЕДБ', 'НКЗ', 'НКД',\n  'ТЕЛ', 'ТЕЛЕФОН', 'ФАКС',\n  'Е-ПОШТА', 'Е ПОШТА', 'ЕПОШТА',\n  'E-MAIL', 'EMAIL', 'АДРЕСА', 'ГРАД',\n  'ОПШТИНА', 'ДЕЈНОСТ',\n  'ВЕБ', 'ВЕБ СТРАНА', 'WEB',\n  'ОСНОВНИ ИНФОРМАЦИИ',\n  'КОНТАКТ', 'ПРАВНА ФОРМА',\n  'ГОДИНА НА ОСНОВАЊЕ',\n  'СТАТУС', 'ВРАБОТЕНИ',\n  'ПРИХОД', 'СОПСТВЕНИЦИ',\n  'МЕНАЏМЕНТ'\n];\n\nfunction looksLikeLabel(line) {\n  var n = normLabel(line);\n  if (!n) return true;\n  if (/[:：]\\s*$/.test(cleanWhitespace(line))) return true;\n  for (var i = 0; i < KNOWN_LABELS.length; i++) {\n    if (n === normLabel(KNOWN_LABELS[i])) return true;\n  }\n  return false;\n}\n\n/*\n * Match `label` at the start of `raw`.\n * Returns null when the line does not start with the label, otherwise the\n * remainder of the line ('' when the line is the bare label).\n */\nfunction labelRest(raw, label) {\n  var re = new RegExp(\n    '^\\\\s*(?:[•·*\\\\-]\\\\s*)?' + escapeRe(label) + LABEL_BOUNDARY + '\\\\s*[:：\\\\-–—]?\\\\s*(.*)$',\n    'i'\n  );\n  var m = re.exec(cleanWhitespace(raw));\n  return m ? cleanWhitespace(m[1]) : null;\n}\n\n/*\n * Find every value associated with any of `labels`.\n * Tier A: \"LABEL: value\" on one line.\n * Tier B: a bare \"LABEL\" line, value on one of the following lines.\n */\nfunction findAllLabelValues(lines, labels, opts) {\n  opts = opts || {};\n  var lookahead = opts.lookahead === undefined ? 2 : opts.lookahead;\n  var validate = opts.validate || function () { return true; };\n  var out = [];\n  for (var i = 0; i < lines.length; i++) {\n    for (var j = 0; j < labels.length; j++) {\n      var rest = labelRest(lines[i], labels[j]);\n      if (rest === null) continue;\n      if (rest) {\n        if (validate(rest)) out.push({ value: rest, strategy: 'label-same-line:' + labels[j], line: i });\n        break;\n      }\n      for (var k = 1; k <= lookahead && i + k < lines.length; k++) {\n        var cand = lines[i + k];\n        if (looksLikeLabel(cand)) break;\n        if (validate(cand)) {\n          out.push({ value: cand, strategy: 'label-next-line:' + labels[j], line: i + k });\n          break;\n        }\n      }\n      break;\n    }\n  }\n  return out;\n}\n\nfunction findLabelValue(lines, labels, opts) {\n  var all = findAllLabelValues(lines, labels, opts);\n  return all.length ? all[0] : null;\n}\n\n/* ------------------------------------------------------------------ */\n/* Field extractors                                                     */\n/* ------------------------------------------------------------------ */\n\nfunction attrValue(html, attrRe) {\n  var m = attrRe.exec(String(html || ''));\n  return m ? cleanWhitespace(decodeEntities(m[1])) : '';\n}\n\nfunction extractCompanyName(html, lines) {\n  var h = String(html || '');\n\n  var h1 = /<h1\\b[^>]*>([\\s\\S]*?)<\\/h1>/i.exec(h);\n  if (h1) {\n    var v = cleanWhitespace(decodeEntities(h1[1].replace(/<[^>]*>/g, ' ')));\n    if (v) return { value: v, strategy: 'h1' };\n  }\n\n  var og = attrValue(h, /<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']*)[\"']/i) ||\n           attrValue(h, /<meta[^>]+content=[\"']([^\"']*)[\"'][^>]+property=[\"']og:title[\"']/i);\n  if (og) return { value: stripSiteSuffix(og), strategy: 'og:title' };\n\n  var title = /<title\\b[^>]*>([\\s\\S]*?)<\\/title>/i.exec(h);\n  if (title) {\n    var t = stripSiteSuffix(cleanWhitespace(decodeEntities(title[1])));\n    if (t) return { value: t, strategy: 'title' };\n  }\n\n  var itemprop = attrValue(h, /<[^>]+itemprop=[\"']name[\"'][^>]*>([^<]{2,200})</i);\n  if (itemprop) return { value: itemprop, strategy: 'itemprop=name' };\n\n  if (lines && lines.length) {\n    for (var i = 0; i < Math.min(lines.length, 40); i++) {\n      if (/(ДООЕЛ|ДОО|АД|ТП|ЈТД|ДООЕЛ)\\b/i.test(lines[i]) && lines[i].length > 5) {\n        return { value: lines[i], strategy: 'legal-form-line' };\n      }\n    }\n  }\n  return { value: '', strategy: 'none' };\n}\n\nfunction stripSiteSuffix(s) {\n  return cleanWhitespace(\n    String(s || '').replace(/\\s*[|–—\\-]\\s*CompanyWall.*$/i, '')\n      .replace(/\\s*[|–—\\-]\\s*companywall\\.com\\.mk.*$/i, '')\n  );\n}\n\nfunction digitsOnly(s) { return String(s || '').replace(/\\D+/g, ''); }\n\nfunction extractEmbs(html, lines) {\n  var byLabel = findLabelValue(lines, ['ЕМБС', 'МБС', 'Матичен број', 'Единствен матичен број'], {\n    validate: function (v) { var d = digitsOnly(v); return d.length >= 6 && d.length <= 9 && d === cleanWhitespace(v).replace(/[\\s\\-]/g, ''); }\n  });\n  if (byLabel) return { value: digitsOnly(byLabel.value), strategy: byLabel.strategy };\n\n  var text = lines.join('\\n');\n  var re = /(?:ЕМБС|Матичен\\s*број)\\s*[:：\\-–]?\\s*([0-9][0-9\\s\\-]{4,12})/i;\n  var m = re.exec(text);\n  if (m) {\n    var d = digitsOnly(m[1]);\n    if (d.length >= 6 && d.length <= 9) return { value: d, strategy: 'regex-text' };\n  }\n  return { value: '', strategy: 'none' };\n}\n\nfunction extractEdb(html, lines) {\n  var validate = function (v) {\n    var s = cleanWhitespace(v).replace(/[\\s\\-]/g, '');\n    return /^(MK)?\\d{12,15}$/i.test(s);\n  };\n  var byLabel = findLabelValue(lines, ['ЕДБ', 'Даночен број', 'Единствен даночен број'], { validate: validate });\n  if (byLabel) return { value: cleanWhitespace(byLabel.value).replace(/[\\s\\-]/g, ''), strategy: byLabel.strategy };\n\n  var text = lines.join('\\n');\n  var m = /(?:ЕДБ|Даночен\\s*број)\\s*[:：\\-–]?\\s*((?:MK)?[0-9][0-9\\s\\-]{10,18})/i.exec(text);\n  if (m) {\n    var v = cleanWhitespace(m[1]).replace(/[\\s\\-]/g, '');\n    if (validate(v)) return { value: v, strategy: 'regex-text' };\n  }\n  return { value: '', strategy: 'none' };\n}\n\nvar EMAIL_RE = /[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}/g;\nvar EMAIL_BLOCKLIST = /(companywall|sentry|example\\.(com|org)|domain\\.com|yourdomain|sentry\\.io|wixpress|googlemail\\.com$)/i;\n\nfunction isUsableEmail(e) {\n  if (!e) return false;\n  if (EMAIL_BLOCKLIST.test(e)) return false;\n  if (/\\.(png|jpg|jpeg|gif|svg|webp|css|js)$/i.test(e)) return false;\n  return /^[^@]+@[^@]+\\.[A-Za-z]{2,}$/.test(e);\n}\n\nfunction extractEmails(html, lines) {\n  var found = [];\n  var strategies = [];\n  var h = String(html || '');\n\n  var re = /href\\s*=\\s*[\"']mailto:([^\"'?]+)/gi;\n  var m;\n  while ((m = re.exec(h)) !== null) {\n    var e = cleanWhitespace(decodeEntities(m[1])).toLowerCase();\n    if (isUsableEmail(e)) { found.push(e); }\n  }\n  if (found.length) strategies.push('mailto');\n\n  if (!found.length) {\n    var labelled = findAllLabelValues(lines, ['Е-ПОШТА', 'Е ПОШТА', 'ЕПОШТА', 'Е-mail', 'E-MAIL', 'EMAIL', 'Мејл', 'Пошта'], {\n      validate: function (v) { return EMAIL_RE.test(v) ? (EMAIL_RE.lastIndex = 0, true) : (EMAIL_RE.lastIndex = 0, false); }\n    });\n    for (var i = 0; i < labelled.length; i++) {\n      var mm = String(labelled[i].value).match(EMAIL_RE) || [];\n      for (var j = 0; j < mm.length; j++) {\n        if (isUsableEmail(mm[j].toLowerCase())) found.push(mm[j].toLowerCase());\n      }\n    }\n    if (found.length) strategies.push('label');\n  }\n\n  if (!found.length) {\n    var all = lines.join('\\n').match(EMAIL_RE) || [];\n    for (var k = 0; k < all.length; k++) {\n      if (isUsableEmail(all[k].toLowerCase())) found.push(all[k].toLowerCase());\n    }\n    if (found.length) strategies.push('text-regex');\n  }\n\n  return { value: uniq(found).join(';'), strategy: strategies.join('+') || 'none' };\n}\n\nfunction phoneDigits(s) { return String(s || '').replace(/[^\\d]/g, ''); }\n\nfunction looksLikePhone(s) {\n  var t = cleanWhitespace(s);\n  if (!t) return false;\n  if (!/^[+(]?[\\d][\\d\\s()\\-.\\/]{5,24}$/.test(t)) return false;\n  var d = phoneDigits(t);\n  return d.length >= 6 && d.length <= 15;\n}\n\nfunction splitPhoneList(v) {\n  return String(v || '')\n    .split(/[;,|]|\\s\\/\\s|и\\s/gi)\n    .map(cleanWhitespace)\n    .filter(function (x) { return x.length > 0; });\n}\n\nfunction extractPhones(html, lines) {\n  var found = [];\n  var strategies = [];\n  var h = String(html || '');\n\n  /* Prefer the anchor's visible text (\"033 123 456\") over the href payload\n   * (\"+38933123456\"), falling back to the href when the text is an icon. */\n  var re = /<a\\b[^>]*href\\s*=\\s*[\"']tel:([^\"']+)[\"'][^>]*>([\\s\\S]{0,160}?)<\\/a>/gi;\n  var m;\n  while ((m = re.exec(h)) !== null) {\n    var label = cleanWhitespace(decodeEntities(m[2].replace(/<[^>]*>/g, ' ')));\n    var href = cleanWhitespace(decodeEntities(m[1]));\n    var chosen = looksLikePhone(label) ? label : href;\n    if (looksLikePhone(chosen)) found.push(chosen);\n  }\n  var bareRe = /href\\s*=\\s*[\"']tel:([^\"']+)[\"']/gi;\n  var m0;\n  while ((m0 = bareRe.exec(h)) !== null) {\n    var t0 = cleanWhitespace(decodeEntities(m0[1]));\n    if (looksLikePhone(t0)) found.push(t0);\n  }\n  if (found.length) strategies.push('tel-href');\n\n  var labels = ['ТЕЛ', 'Телефон', 'Телефони', 'Моб', 'Мобилен', 'Контакт телефон'];\n  var labelled = findAllLabelValues(lines, labels, {\n    lookahead: 3,\n    validate: function (v) { return splitPhoneList(v).some(looksLikePhone); }\n  });\n  for (var i = 0; i < labelled.length; i++) {\n    var parts = splitPhoneList(labelled[i].value);\n    for (var j = 0; j < parts.length; j++) if (looksLikePhone(parts[j])) found.push(parts[j]);\n  }\n  if (labelled.length) strategies.push('label');\n\n  /* A bare \"ТЕЛ\" line followed by several phone lines. */\n  for (var x = 0; x < lines.length; x++) {\n    var isBare = labels.some(function (lb) { return labelRest(lines[x], lb) === ''; });\n    if (!isBare) continue;\n    for (var y = 1; y <= 4 && x + y < lines.length; y++) {\n      if (!looksLikePhone(lines[x + y])) break;\n      found.push(cleanWhitespace(lines[x + y]));\n      if (strategies.indexOf('label-block') === -1) strategies.push('label-block');\n    }\n  }\n\n  var seen = {};\n  var out = [];\n  for (var z = 0; z < found.length; z++) {\n    var key = phoneDigits(found[z]).replace(/^389/, '0');\n    if (!key || seen[key]) continue;\n    seen[key] = true;\n    out.push(cleanWhitespace(found[z]));\n  }\n  return { value: out.join(';'), strategy: strategies.join('+') || 'none' };\n}\n\n/* Longest first so \"Извршен директор\" wins over \"Директор\". */\nvar OWNER_ROLES = [\n  'Сопственици',\n  'Сопственик',\n  'Содружник',\n  'Основач',\n  'Управители',\n  'Управител',\n  'Генерален директор',\n  'Извршен директор',\n  'Директор',\n  'Застапник',\n  'Овластено лице',\n  'Одговорно лице',\n  'Ликвидатор',\n  'Прокурист',\n  'Претседател',\n  'Член на управен одбор',\n  'Управен одбор',\n  'Менаџер'\n].sort(function (a, b) { return b.length - a.length; });\n\nvar PCT_RE = /\\(?\\s*(\\d{1,3}(?:[.,]\\d+)?)\\s*%\\s*\\)?/;\n\n/* \"СОПСТВЕНИЦИ И МЕНАЏМЕНТ\" is a section heading, not \"Сопственици: И МЕНАЏМЕНТ\". */\nvar HEADING_WORDS = 'СОПСТВЕНИЦИ|СОПСТВЕНИК|СОПСТВЕНОСТ|МЕНАЏМЕНТ|УПРАВА|УПРАВИТЕЛИ|УПРАВИТЕЛ|СОДРУЖНИЦИ|ЗАСТАПНИЦИ|ЗАСТАПНИК|ОДГОВОРНИ ЛИЦА|ОВЛАСТЕНИ ЛИЦА|ДИРЕКТОРИ';\nvar HEADING_RE = new RegExp('^(?:' + HEADING_WORDS + ')(?:\\\\s*(?:И|,|\\\\/)\\\\s*(?:' + HEADING_WORDS + '))*$');\n\nfunction isSectionHeading(line) {\n  return HEADING_RE.test(normLabel(line));\n}\n\nfunction isPersonish(s) {\n  var t = cleanWhitespace(s);\n  if (t.length < 3 || t.length > 160) return false;\n  if (/^\\d+$/.test(t)) return false;\n  if (looksLikeLabel(t)) return false;\n  return /[A-Za-zЀ-ӿ]{2,}/.test(t);\n}\n\nfunction extractOwners(lines) {\n  var entries = [];\n  var strategies = [];\n\n  for (var i = 0; i < lines.length; i++) {\n    var line = lines[i];\n\n    /* Tier A: \"Улога: ИМЕ (50.00%)\" on a single line. */\n    var matchedRole = null;\n    var rest = null;\n    for (var r = 0; r < OWNER_ROLES.length; r++) {\n      var candidate = labelRest(line, OWNER_ROLES[r]);\n      if (candidate !== null) { matchedRole = OWNER_ROLES[r]; rest = candidate; break; }\n    }\n\n    /* A section heading opens a block of entries; it is never an entry itself. */\n    if (matchedRole !== null && isSectionHeading(line)) rest = '';\n\n    if (matchedRole !== null && rest) {\n      if (isPersonish(rest)) {\n        entries.push(formatOwner(matchedRole, rest, lines[i + 1]));\n        if (strategies.indexOf('role-same-line') === -1) strategies.push('role-same-line');\n      }\n      continue;\n    }\n\n    /* Tier B: bare \"Улога\" line, names on the following lines. */\n    if (matchedRole !== null && rest === '') {\n      for (var k = 1; k <= 6 && i + k < lines.length; k++) {\n        var nxt = lines[i + k];\n        if (isRoleLine(nxt) || looksLikeLabel(nxt)) break;\n        if (!isPersonish(nxt)) break;\n        entries.push(formatOwner(matchedRole, nxt, lines[i + k + 1]));\n        if (strategies.indexOf('role-block') === -1) strategies.push('role-block');\n      }\n      continue;\n    }\n\n    /* Tier C: \"ИМЕ ПРЕЗИМЕ - Управител\" (reversed order). */\n    var revd = /^(.{3,120}?)\\s*[\\-–—]\\s*(.{3,60})$/.exec(line);\n    if (revd) {\n      var tail = cleanWhitespace(revd[2]);\n      for (var q = 0; q < OWNER_ROLES.length; q++) {\n        if (normLabel(tail) === normLabel(OWNER_ROLES[q]) && isPersonish(revd[1])) {\n          entries.push(formatOwner(OWNER_ROLES[q], revd[1], lines[i + 1]));\n          if (strategies.indexOf('role-reversed') === -1) strategies.push('role-reversed');\n          break;\n        }\n      }\n    }\n  }\n\n  return { value: uniq(entries).join('; '), strategy: strategies.join('+') || 'none', count: uniq(entries).length };\n}\n\nfunction isRoleLine(line) {\n  for (var r = 0; r < OWNER_ROLES.length; r++) {\n    if (labelRest(line, OWNER_ROLES[r]) !== null) return true;\n  }\n  return false;\n}\n\nfunction formatOwner(role, name, nextLine) {\n  var n = cleanWhitespace(name).replace(/[;]+$/, '');\n  var pct = PCT_RE.exec(n);\n  if (!pct && nextLine) {\n    var only = cleanWhitespace(nextLine);\n    if (/^\\(?\\s*\\d{1,3}(?:[.,]\\d+)?\\s*%\\s*\\)?$/.test(only)) {\n      n = n + ' (' + only.replace(/[()]/g, '').trim() + ')';\n    }\n  }\n  return cleanWhitespace(role) + ': ' + n;\n}\n\nfunction extractNkz(lines) {\n  var order = [\n    { labels: ['НКЗ'], tag: 'NKZ' },\n    { labels: ['НКД'], tag: 'NKD' },\n    { labels: ['Шифра на дејност', 'Приоритетна дејност', 'Главна дејност', 'Дејност'], tag: 'DEJNOST' }\n  ];\n  for (var i = 0; i < order.length; i++) {\n    var hit = findLabelValue(lines, order[i].labels, { lookahead: 2, validate: function (v) { return cleanWhitespace(v).length > 0; } });\n    if (!hit) continue;\n    var value = cleanWhitespace(hit.value);\n    /* A bare code such as \"47.73\" usually has its description on the next line. */\n    if (/^\\d{2}([.,]\\d{1,3})?$/.test(value)) {\n      var next = lines[hit.line + 1];\n      if (next && !looksLikeLabel(next) && /[A-Za-zЀ-ӿ]{3,}/.test(next)) {\n        value = value + ' ' + cleanWhitespace(next);\n      }\n    }\n    return { value: value, strategy: order[i].tag + '/' + hit.strategy };\n  }\n  return { value: '', strategy: 'none' };\n}\n\nvar STREET_RE = /(^|[\\s,(])(ул\\.|улица|бул\\.|булевар|нас\\.|населба|бб|плоштад)/i;\n\nfunction extractAddress(html, lines, city, companyName) {\n  var h = String(html || '');\n\n  var byLabel = findLabelValue(lines, ['Адреса', 'Адреса на седиште', 'Седиште'], {\n    lookahead: 2,\n    validate: function (v) { return cleanWhitespace(v).length > 4 && !looksLikeLabel(v); }\n  });\n  if (byLabel) return { value: byLabel.value, strategy: byLabel.strategy };\n\n  var attrRe = /<[^>]*(?:itemprop=[\"'](?:address|streetAddress)[\"']|class=[\"'][^\"']*\\baddress\\b[^\"']*[\"'])[^>]*>([\\s\\S]{0,400}?)<\\/(?:div|span|p|address|td|li)>/i;\n  var mm = attrRe.exec(h);\n  if (mm) {\n    var v = cleanWhitespace(decodeEntities(mm[1].replace(/<[^>]*>/g, ' ')));\n    if (v.length > 4) return { value: v, strategy: 'attr-address' };\n  }\n\n  var limit = Math.min(lines.length, 80);\n  for (var i = 0; i < limit; i++) {\n    var line = lines[i];\n    if (looksLikeLabel(line) || line.length < 6 || line.length > 200) continue;\n    if (companyName && normLabel(line) === normLabel(companyName)) continue;\n    if (STREET_RE.test(line) && (!city || line.toLowerCase().indexOf(String(city).toLowerCase()) !== -1 || /\\d/.test(line))) {\n      return { value: line, strategy: 'street-marker-line' };\n    }\n  }\n\n  if (city) {\n    for (var j = 0; j < limit; j++) {\n      var l2 = lines[j];\n      if (looksLikeLabel(l2) || l2.length < 6 || l2.length > 200) continue;\n      if (l2.toLowerCase().indexOf(String(city).toLowerCase()) !== -1 && /\\d/.test(l2)) {\n        return { value: l2, strategy: 'city-line' };\n      }\n    }\n  }\n\n  return { value: '', strategy: 'none' };\n}\n\nfunction uniq(arr) {\n  var seen = {};\n  var out = [];\n  for (var i = 0; i < arr.length; i++) {\n    var v = cleanWhitespace(arr[i]);\n    if (!v) continue;\n    var k = v.toLowerCase();\n    if (seen[k]) continue;\n    seen[k] = true;\n    out.push(v);\n  }\n  return out;\n}\n\n/* ------------------------------------------------------------------ */\n/* Search results page                                                  */\n/* ------------------------------------------------------------------ */\n\nvar PROFILE_PATH_RE = /\\/kompanija\\//i;\n\nfunction absolutise(href, origin) {\n  var u = cleanWhitespace(decodeEntities(String(href || '').replace(/\\\\\\//g, '/')));\n  if (!u) return '';\n  if (/^https?:\\/\\//i.test(u)) return u;\n  if (u.indexOf('//') === 0) return 'https:' + u;\n  if (u.charAt(0) !== '/') u = '/' + u;\n  return (origin || SITE_ORIGIN) + u;\n}\n\nfunction normaliseProfileUrl(u) {\n  var s = String(u || '').split('#')[0].split('?')[0];\n  return s.replace(/\\/+$/, '');\n}\n\nfunction extractProfileLinks(html, origin) {\n  var h = String(html || '');\n  var raw = [];\n\n  var hrefRe = /href\\s*=\\s*[\"']([^\"']+)[\"']/gi;\n  var m;\n  while ((m = hrefRe.exec(h)) !== null) {\n    if (PROFILE_PATH_RE.test(m[1])) raw.push(m[1]);\n  }\n\n  /* JSON/JS payloads escape the slashes: \"\\/kompanija\\/slug\\/ID\" */\n  var jsonRe = /\\\\?\\/kompanija\\\\?\\/[^\"'\\\\\\s<>]+(?:\\\\?\\/[^\"'\\\\\\s<>]+)?/gi;\n  var m2;\n  while ((m2 = jsonRe.exec(h)) !== null) raw.push(m2[0]);\n\n  var abs = raw.map(function (x) { return normaliseProfileUrl(absolutise(x, origin)); })\n    .filter(function (x) { return x && PROFILE_PATH_RE.test(x); })\n    .filter(function (x) { return !/\\/kompanija\\/?$/i.test(x); });\n\n  var strict = abs.filter(function (x) { return /\\/kompanija\\/[^\\/]+\\/[^\\/]+$/i.test(x); });\n  var chosen = strict.length ? strict : abs;\n\n  return { links: uniq(chosen), strict: strict.length > 0 };\n}\n\nvar NO_RESULT_MARKERS = [\n  'нема резултат',\n  'не се пронајдени',\n  'нема пронајдени',\n  'нема податоци',\n  '0 резултат',\n  'no results',\n  'not found'\n];\n\nfunction hasNoResultsMarker(text) {\n  var t = String(text || '').toLowerCase();\n  for (var i = 0; i < NO_RESULT_MARKERS.length; i++) {\n    if (t.indexOf(NO_RESULT_MARKERS[i]) !== -1) return NO_RESULT_MARKERS[i];\n  }\n  return '';\n}\n\n/* Best-effort \"showing X of Y\" style number, logged for QC only. */\nfunction extractTotalCount(lines) {\n  var text = lines.join('\\n');\n  var patterns = [\n    /(?:пронајдени|вкупно|резултати)\\s*[:\\-]?\\s*([\\d.,\\s]{1,12})/i,\n    /([\\d.,\\s]{1,12})\\s*(?:резултати|компании|друштва)/i,\n    /од\\s+([\\d.,\\s]{1,12})/i\n  ];\n  for (var i = 0; i < patterns.length; i++) {\n    var m = patterns[i].exec(text);\n    if (m) {\n      var n = digitsOnly(m[1]);\n      if (n) return { raw: cleanWhitespace(m[0]), number: parseInt(n, 10) };\n    }\n  }\n  return { raw: '', number: null };\n}\n\n/* ------------------------------------------------------------------ */\n/* Whole-page parsers                                                   */\n/* ------------------------------------------------------------------ */\n\nfunction isScrapingBeeError(body) {\n  var s = cleanWhitespace(body).slice(0, 400);\n  if (!s) return 'empty response body';\n  if (s.charAt(0) === '{' && /\"(message|error|errors)\"\\s*:/i.test(s)) return s.slice(0, 300);\n  return '';\n}\n\nfunction parseProfile(html, ctx) {\n  ctx = ctx || {};\n  var lines = htmlToLines(html);\n  var name = extractCompanyName(html, lines);\n  var embs = extractEmbs(html, lines);\n  var edb = extractEdb(html, lines);\n  var email = extractEmails(html, lines);\n  var phone = extractPhones(html, lines);\n  var owners = extractOwners(lines);\n  var nkz = extractNkz(lines);\n  var address = extractAddress(html, lines, ctx.city, name.value);\n\n  var fields = {\n    company_name: name.value,\n    embs: embs.value,\n    tax_number: edb.value,\n    email: email.value,\n    phone: phone.value,\n    owners: owners.value,\n    nkz: nkz.value,\n    address: address.value\n  };\n\n  var strategies = {\n    company_name: name.strategy,\n    embs: embs.strategy,\n    tax_number: edb.strategy,\n    email: email.strategy,\n    phone: phone.strategy,\n    owners: owners.strategy,\n    nkz: nkz.strategy,\n    address: address.strategy\n  };\n\n  var missing = Object.keys(fields).filter(function (k) { return !fields[k]; });\n\n  /* EMBS is the field every downstream step depends on. If the plain HTML did\n   * not yield one, the page is worth one paid render_js retry. */\n  var needsJs = !fields.embs;\n\n  return {\n    fields: fields,\n    strategies: strategies,\n    missing: missing,\n    needsJs: needsJs,\n    lineCount: lines.length,\n    htmlLength: String(html || '').length\n  };\n}\n/* ---- end of inlined parser library ---- */\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\nconst req = (st && st.current) ? st.current : {};\nconst city = req.city || (st ? st.city : '');\nconst profileUrl = req.profile_url || '';\nconst triedJs = String(req.render_js) === 'true';\n\nlet html = '';\ntry {\n  const raw = $input.first().json || {};\n  html = typeof raw.data === 'string' ? raw.data\n    : (typeof raw.body === 'string' ? raw.body : '');\n} catch (e) {\n  html = '';\n}\n\nconst fail = (message, extra) => [{\n  json: Object.assign({\n    _status: 'parse_failed',\n    city: city,\n    profile_url: profileUrl,\n    error_message: message,\n    render_js_used: triedJs\n  }, extra || {})\n}];\n\nconst beeError = isScrapingBeeError(html);\nif (beeError) {\n  if (!triedJs) {\n    return [{ json: { _status: 'needs_js', _retry_js: true, profile_url: profileUrl, city: city, reason: 'ScrapingBee error body on plain fetch' } }];\n  }\n  return fail('ScrapingBee error response: ' + beeError);\n}\n\nlet parsed;\ntry {\n  parsed = parseProfile(html, { city: city });\n} catch (e) {\n  return fail('Parser exception: ' + (e && e.message ? e.message : String(e)));\n}\n\nif (parsed.needsJs && !triedJs) {\n  return [{\n    json: {\n      _status: 'needs_js',\n      _retry_js: true,\n      profile_url: profileUrl,\n      city: city,\n      reason: 'no company name and no EMBS in plain HTML (html length ' + parsed.htmlLength + ')'\n    }\n  }];\n}\n\nif (!parsed.fields.embs) {\n  return fail(\n    'EMBS not found on page (render_js=' + triedJs + ', html ' + parsed.htmlLength + ' bytes, '\n    + parsed.lineCount + ' text lines). Missing fields: ' + parsed.missing.join(', '),\n    { company_name: parsed.fields.company_name }\n  );\n}\n\n/* QC: count blank fields per field name so the run summary can flag selector drift. */\nst.stats.profilesParsed++;\nfor (const key of parsed.missing) {\n  st.stats.missingByField[key] = (st.stats.missingByField[key] || 0) + 1;\n}\n\nreturn [{\n  json: {\n    _status: 'ok',\n    city: city,\n    company_name: parsed.fields.company_name,\n    embs: parsed.fields.embs,\n    tax_number: parsed.fields.tax_number,\n    email: parsed.fields.email,\n    phone: parsed.fields.phone,\n    owners: parsed.fields.owners,\n    nkz: parsed.fields.nkz,\n    address: parsed.fields.address,\n    profile_url: profileUrl,\n    _render_js_used: triedJs,\n    _missing_fields: parsed.missing.join(','),\n    _strategies: parsed.strategies\n  }\n}];\n"
+      },
+      "id": "00000000-0000-4000-8000-000000000021",
+      "name": "Parse Profile",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000022",
+              "leftValue": "={{ $json._status }}",
+              "rightValue": "needs_js",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-000000000023",
+      "name": "Needs JS Retry?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000024",
+              "leftValue": "={{ $json._status }}",
+              "rightValue": "ok",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-000000000025",
+      "name": "Parse OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2600,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Filter New EMBS\"  (Run Once for All Items)\n * Marks items whose EMBS is already in the sheet (or already appended in this\n * run). Items are never dropped - dropping them would stall the batch loop.\n */\n\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\n\nreturn $input.all().map((item) => {\n  const j = Object.assign({}, item.json);\n  const key = String(j.embs || '').replace(/\\D+/g, '');\n\n  let skip = false;\n  let reason = '';\n\n  if (!key) {\n    skip = true;\n    reason = 'no EMBS';\n  } else if (st.existing[key]) {\n    skip = true;\n    reason = 'EMBS already in sheet';\n  } else if (st.seen[key]) {\n    skip = true;\n    reason = 'EMBS already appended in this run';\n  }\n\n  if (skip) {\n    st.stats.skippedDuplicate++;\n  } else {\n    st.seen[key] = true;\n    st.existing[key] = true;\n    st.stats.appended++;\n  }\n\n  j._skip = skip;\n  j._skip_reason = reason;\n  return { json: j };\n});\n"
+      },
+      "id": "00000000-0000-4000-8000-000000000026",
+      "name": "Filter New EMBS",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2800,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8000-000000000027",
+              "leftValue": "={{ $json._skip ? 'skip' : 'new' }}",
+              "rightValue": "new",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-000000000028",
+      "name": "Is New Company?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        3000,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.spreadsheet_id }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.sheet_tab }}",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "City": "={{ $json.city }}",
+            "Company Name": "={{ $json.company_name }}",
+            "EMBS": "={{ $json.embs }}",
+            "Tax Number": "={{ $json.tax_number }}",
+            "Email": "={{ $json.email }}",
+            "Phone": "={{ $json.phone }}",
+            "Owners/Managers": "={{ $json.owners }}",
+            "NKZ": "={{ $json.nkz }}",
+            "Address": "={{ $json.address }}",
+            "Profile URL": "={{ $json.profile_url }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Company Name",
+              "displayName": "Company Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "EMBS",
+              "displayName": "EMBS",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Tax Number",
+              "displayName": "Tax Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Phone",
+              "displayName": "Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Owners/Managers",
+              "displayName": "Owners/Managers",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "NKZ",
+              "displayName": "NKZ",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Address",
+              "displayName": "Address",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Profile URL",
+              "displayName": "Profile URL",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-000000000029",
+      "name": "Append Company Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        3200,
+        120
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* n8n Code node: \"Build Error Row\"  (Run Once for All Items)\n * Fed by the HTTP error output of \"Fetch Profile Page\" and by parse failures.\n * Normalises both shapes into the Errors-tab schema.\n */\n\n\nconst sd = $getWorkflowStaticData('global');\nconst st = sd.cw;\n\n/* The in-flight request, recorded by \"Build Profile Request\". */\nconst req = (st && st.current) ? st.current : {};\n\nreturn $input.all().map((item) => {\n  const j = item.json || {};\n\n  let message = j.error_message\n    || (j.error && (j.error.message || j.error.description))\n    || j.message\n    || (typeof j.error === 'string' ? j.error : '')\n    || 'Unknown failure while fetching or parsing the profile page';\n\n  if (j.httpCode || j.statusCode) {\n    message = 'HTTP ' + (j.httpCode || j.statusCode) + ': ' + message;\n  }\n\n  const url = j.profile_url || req.profile_url || '';\n  const city = j.city || req.city || (st ? st.city : '');\n\n  if (st) st.stats.errors++;\n\n  return {\n    json: {\n      city: city,\n      profile_url: url,\n      error_message: String(message).slice(0, 900),\n      timestamp: new Date().toISOString()\n    }\n  };\n});\n"
+      },
+      "id": "00000000-0000-4000-8000-00000000002a",
+      "name": "Build Error Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.spreadsheet_id }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "={{ $('Config').first().json.errors_tab }}",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "City": "={{ $json.city }}",
+            "Profile URL": "={{ $json.profile_url }}",
+            "Error Message": "={{ $json.error_message }}",
+            "Timestamp": "={{ $json.timestamp }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "City",
+              "displayName": "City",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Profile URL",
+              "displayName": "Profile URL",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Error Message",
+              "displayName": "Error Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8000-00000000002b",
+      "name": "Append Error Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2400,
+        560
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "content": "## 1. Switch city here\n\nEdit **only** `city_name` and `base_search_url` in the **Config** node before each run, then hit Execute Workflow.\n\n`base_search_url` must NOT contain `&p=` - the workflow appends the page parameter itself.\n\nAlso set `spreadsheet_id` once, and make sure the spreadsheet has a `Companies` tab and an `Errors` tab with their header rows.",
+        "height": 300,
+        "width": 420,
+        "color": 4
+      },
+      "id": "00000000-0000-4000-8000-00000000002c",
+      "name": "Note - Switch city",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -640,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Pagination loop\n\nBuild -> Fetch -> Parse -> Done?\n\nNot done: wait, then loop back with `p+1` (or the same page with `render_js=true` when the plain HTML had no company links).\n\nStops on: zero links, zero *new* links, repeated page content, a no-results marker, or `max_pages`.",
+        "height": 300,
+        "width": 700,
+        "color": 5
+      },
+      "id": "00000000-0000-4000-8000-00000000002d",
+      "name": "Note - Pagination loop",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        180,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Profile loop\n\nOne company at a time: wait -> fetch (plain) -> parse.\n\nNo name and no EMBS => automatic retry with `render_js=true`. Still unusable, or the HTTP call failed after 3 retries => a row on the **Errors** tab, and the loop carries on.\n\nDuplicates (EMBS already in the sheet) are skipped, not appended.",
+        "height": 320,
+        "width": 900,
+        "color": 6
+      },
+      "id": "00000000-0000-4000-8000-00000000002e",
+      "name": "Note - Profile loop",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1560,
+        -140
+      ]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Read Existing Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Existing Rows": {
+      "main": [
+        [
+          {
+            "node": "Init Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Init Run": {
+      "main": [
+        [
+          {
+            "node": "Build Search Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Search Request": {
+      "main": [
+        [
+          {
+            "node": "Fetch Search Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Search Page": {
+      "main": [
+        [
+          {
+            "node": "Parse Search Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Search Page": {
+      "main": [
+        [
+          {
+            "node": "Pagination Done?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pagination Done?": {
+      "main": [
+        [
+          {
+            "node": "Emit Profile URLs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Between Pages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Between Pages": {
+      "main": [
+        [
+          {
+            "node": "Build Search Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Emit Profile URLs": {
+      "main": [
+        [
+          {
+            "node": "Any Profiles Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Profiles Found?": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Profiles",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Search Error Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Search Error Row": {
+      "main": [
+        [
+          {
+            "node": "Append Search Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Profiles": {
+      "main": [
+        [
+          {
+            "node": "Run Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait Between Profiles",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Summary": {
+      "main": [
+        [
+          {
+            "node": "Append Run Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Between Profiles": {
+      "main": [
+        [
+          {
+            "node": "Build Profile Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Profile Request": {
+      "main": [
+        [
+          {
+            "node": "Fetch Profile Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Profile Page": {
+      "main": [
+        [
+          {
+            "node": "Parse Profile",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Profile": {
+      "main": [
+        [
+          {
+            "node": "Needs JS Retry?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs JS Retry?": {
+      "main": [
+        [
+          {
+            "node": "Build Profile Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Parse OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse OK?": {
+      "main": [
+        [
+          {
+            "node": "Filter New EMBS",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter New EMBS": {
+      "main": [
+        [
+          {
+            "node": "Is New Company?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is New Company?": {
+      "main": [
+        [
+          {
+            "node": "Append Company Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Loop Over Profiles",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Company Row": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Profiles",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Error Row": {
+      "main": [
+        [
+          {
+            "node": "Append Error Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Error Row": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Profiles",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "timezone": "Europe/Skopje"
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "companywall-scraper"
+  },
+  "tags": []
+}

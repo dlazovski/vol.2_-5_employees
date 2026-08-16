@@ -1,0 +1,11 @@
+{
+  "name": "companywall-mk-scraper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "n8n workflow that scrapes company data from companywall.com.mk via ScrapingBee into Google Sheets",
+  "scripts": {
+    "build": "node scripts/build-workflow.js",
+    "test": "node scripts/test-parsers.js && node scripts/build-workflow.js && node scripts/simulate-run.js"
+  },
+  "license": "UNLICENSED"
+}
